@@ -15,6 +15,11 @@
 //! `token` (a share link's ticket names the one device it may reach), by the client's console access token (`token`, sent by signed-in
 //! clients), or by its public IP matched against peers registered from that IP
 //! in the last 30 seconds.
+//!
+//! With `user_access` on, who is asking also decides which devices they may
+//! reach: the policy names, per console user, the devices that user may open.
+//! Only a ticket or an access token identifies a user, so a request without
+//! either is refused.
 
 use hbb_common::{log, tokio};
 use serde_derive::{Deserialize, Serialize};
@@ -43,6 +48,11 @@ pub const DENY_UNAPPROVED: &str =
 pub const DENY_INCOMING_ONLY: &str =
     "This device is set to incoming only. It can be controlled but cannot start sessions.";
 pub const DENY_TARGET: &str = "The remote device is not approved on this server.";
+pub const DENY_SIGN_IN: &str =
+    "This server only allows signed-in users to start sessions. Sign in to your account and try again.";
+/// The same for a device that does not exist, so refusals reveal no IDs.
+pub const DENY_USER: &str =
+    "Your account has no access to this device. Ask your administrator to assign it to you.";
 
 /// What the console sends. Mode "approved" means only approved devices may
 /// use signalling; anything else is open.
@@ -66,6 +76,19 @@ pub struct Snapshot {
     /// look like every other one behind it.
     #[serde(default)]
     pub ip_match: bool,
+    /// Check each request's target against what the asking user may reach.
+    #[serde(default)]
+    pub user_access: bool,
+    /// sha256 hex of a console access token -> the user it was issued to.
+    #[serde(default)]
+    pub token_users: HashMap<String, String>,
+    /// Users who may reach every device (administrators).
+    #[serde(default)]
+    pub all_access: HashSet<String>,
+    /// User -> the devices they may reach. A user in neither list, such as a
+    /// disabled one, reaches nothing.
+    #[serde(default)]
+    pub user_devices: HashMap<String, HashSet<String>>,
 }
 
 impl Snapshot {
@@ -90,6 +113,18 @@ impl Snapshot {
             DENY_INCOMING_ONLY
         } else {
             DENY_UNAPPROVED
+        }
+    }
+
+    /// May console user `user` start a session to `target`?
+    fn check_user(&self, user: &str, target: &str) -> Result<(), &'static str> {
+        if !self.user_access
+            || self.all_access.contains(user)
+            || self.user_devices.get(user).map_or(false, |ids| ids.contains(target))
+        {
+            Ok(())
+        } else {
+            Err(DENY_USER)
         }
     }
 }
@@ -217,6 +252,18 @@ fn ticket_valid(token: &str, secret: &str, target: &str) -> bool {
     hmacsha256::Tag::from_slice(&unhex(sig)) == Some(state.finalize())
 }
 
+/// The console user a web client ticket was issued to, from its `web-<user>`
+/// subject. None for a share link's ticket, which has no user and is held to
+/// its one device instead. Only meaningful once ticket_valid() passed.
+fn ticket_user(token: &str) -> Option<&str> {
+    let mut parts = token.split('.');
+    if parts.next() == Some(BOUND_TICKET_PREFIX) {
+        return None;
+    }
+    // An unreadable subject is a user with no access, not a share link.
+    Some(parts.nth(1).and_then(|s| s.strip_prefix("web-")).unwrap_or_default())
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     if s.len() % 2 != 0 {
         return vec![];
@@ -239,15 +286,20 @@ pub fn check_initiator(token: &str, ip: IpAddr, target: &str) -> Result<(), &'st
     };
     if !token.is_empty() {
         if ticket_valid(token, &secret, target) {
-            return Ok(());
+            return ticket_user(token).map_or(Ok(()), |user| snap.check_user(user, target));
         }
-        if let Some(id) = snap.tokens.get(&hex(&sha256::hash(token.as_bytes()).0)) {
-            return if snap.may_initiate(id) {
-                Ok(())
-            } else {
-                Err(snap.denial_for(id))
-            };
+        let hash = hex(&sha256::hash(token.as_bytes()).0);
+        if let Some(id) = snap.tokens.get(&hash) {
+            if !snap.may_initiate(id) {
+                return Err(snap.denial_for(id));
+            }
+            let user = snap.token_users.get(&hash).map(String::as_str);
+            return snap.check_user(user.unwrap_or_default(), target);
         }
+    }
+    // An IP address can point at a device, never at a user.
+    if snap.user_access {
+        return Err(DENY_SIGN_IN);
     }
     let ids = if snap.strict() && !snap.ip_match {
         vec![]
@@ -301,12 +353,13 @@ pub fn describe() -> String {
         None if state.secret.is_empty() => "console link off\n".to_owned(),
         None => "no policy yet: every device allowed\n".to_owned(),
         Some(s) => format!(
-            "mode={} allow={} incoming_only={} tokens={} ip_match={} last_pull={}\n",
+            "mode={} allow={} incoming_only={} tokens={} ip_match={} user_access={} last_pull={}\n",
             if s.strict() { "approved" } else { "open" },
             s.allow.len(),
             s.incoming_only.len(),
             s.tokens.len(),
             s.ip_match,
+            s.user_access,
             state
                 .pulled_at
                 .map(|t| format!("{}s ago", t.elapsed().as_secs()))
@@ -317,16 +370,17 @@ pub fn describe() -> String {
 
 fn install(snap: Snapshot, etag: String, pulled: bool) {
     let summary = format!(
-        "mode={} allow={} incoming_only={}",
+        "mode={} allow={} incoming_only={} user_access={}",
         if snap.strict() { "approved" } else { "open" },
         snap.allow.len(),
-        snap.incoming_only.len()
+        snap.incoming_only.len(),
+        snap.user_access
     );
     if let Ok(mut state) = STATE.write() {
         let changed = state
             .snapshot
             .as_ref()
-            .map_or(true, |old| old.mode != snap.mode);
+            .map_or(true, |old| old.mode != snap.mode || old.user_access != snap.user_access);
         state.snapshot = Some(Arc::new(snap));
         state.etag = etag;
         if pulled {
@@ -394,7 +448,9 @@ pub fn start() {
 async fn run(url: String, secret: String, every: Duration) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .user_agent(format!("cortendesk-server/{}", crate::version::VERSION))
+        // The comment tells the console this server checks user_access, so it
+        // can warn when a server that ignores it is linked.
+        .user_agent(format!("cortendesk-server/{} (user-access)", crate::version::VERSION))
         .build()
     {
         Ok(c) => c,
@@ -548,6 +604,39 @@ mod tests {
         assert!(!ticket_valid(&format!("{old}.{}", sign("s3cret", &old)), "s3cret", "123456789"));
         // A bound ticket relabelled as cdw1 fails the HMAC too.
         assert!(!ticket_valid(&good.replacen("cdw2", "cdw1", 1), "s3cret", "987654321"));
+    }
+
+    #[test]
+    fn ticket_user_reads_only_web_tickets() {
+        assert_eq!(ticket_user("cdw1.99.web-7.sig"), Some("7"));
+        assert_eq!(ticket_user("cdw2.99.123456789.share-7.sig"), None);
+        // Never mistaken for a share link, which is let through.
+        assert_eq!(ticket_user("cdw1.99.other-7.sig"), Some(""));
+        assert_eq!(ticket_user("cdw1"), Some(""));
+    }
+
+    #[test]
+    fn user_access_limits_each_user_to_their_devices() {
+        let mut snap = Snapshot {
+            user_access: true,
+            all_access: ["1".to_owned()].into(),
+            user_devices: [("7".to_owned(), ["desk".to_owned()].into())].into(),
+            ..Default::default()
+        };
+        assert_eq!(snap.check_user("1", "anything"), Ok(()));
+        assert_eq!(snap.check_user("7", "desk"), Ok(()));
+        assert_eq!(snap.check_user("7", "other"), Err(DENY_USER));
+        assert_eq!(snap.check_user("8", "desk"), Err(DENY_USER));
+        assert_eq!(snap.check_user("", "desk"), Err(DENY_USER));
+        snap.user_access = false;
+        assert_eq!(snap.check_user("8", "desk"), Ok(()));
+    }
+
+    #[test]
+    fn a_policy_without_user_access_leaves_it_off() {
+        let snap: Snapshot = serde_json::from_str(r#"{"mode":"approved","allow":["desk"]}"#).unwrap();
+        assert!(!snap.user_access);
+        assert_eq!(snap.check_user("", "desk"), Ok(()));
     }
 
     #[test]

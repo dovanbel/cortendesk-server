@@ -180,6 +180,10 @@ What it does:
   console as pending.
 - A device marked incoming-only can be reached but cannot start a session, in
   either mode.
+- With "Assigned devices only" in the console, a signed-in user, in the RustDesk
+  client or the web client, can only start sessions to devices they own or have
+  through a device group; administrators reach every device. A request without a
+  signed-in user is refused, even with the IP match below turned on.
 - Refused clients see why: "This device is not approved on this server...",
   "This device is set to incoming only...", or "The remote device is not
   approved on this server."

@@ -46,12 +46,16 @@ const PORT_OUTAGE: i32 = 31196;
 const PORT_LAN: i32 = 31206;
 const PORT_LAN_WS: i32 = 31216;
 const PORT_WS_PROXY: i32 = 31226;
+const PORT_USER: i32 = 31236;
+const PORT_USER_OPEN: i32 = 31246;
 
 const SECRET: &str = "test-link-secret";
 
 const DENY_UNAPPROVED: &str = "This device is not approved on this server";
 const DENY_INCOMING_ONLY: &str = "This device is set to incoming only";
 const DENY_TARGET: &str = "The remote device is not approved on this server.";
+const DENY_SIGN_IN: &str = "This server only allows signed-in users to start sessions.";
+const DENY_USER: &str = "Your account has no access to this device.";
 
 // ---- a fake console ---------------------------------------------------------
 
@@ -371,8 +375,12 @@ fn sha256_hex(s: &str) -> String {
 }
 
 fn ticket(expires_in: i64) -> String {
+    signed_ticket("cdw1", expires_in, "web-1")
+}
+
+fn signed_ticket(prefix: &str, expires_in: i64, rest: &str) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-    let signed = format!("cdw1.{}.web-1", now + expires_in);
+    let signed = format!("{prefix}.{}.{rest}", now + expires_in);
     let mut st = hmacsha256::State::init(SECRET.as_bytes());
     st.update(signed.as_bytes());
     let sig: String = st.finalize().0.iter().map(|b| format!("{b:02x}")).collect();
@@ -524,6 +532,142 @@ async fn access_token_and_web_ticket_identify_the_initiator() {
     assert_refused(&mut conn, DENY_UNAPPROVED, punch_hole_response::Failure::LICENSE_MISMATCH).await;
     let mut conn = punch(PORT_TOKEN, &key, &target.id, "").await;
     assert_forwarded(&mut conn, &target).await;
+}
+
+/// Neither a punch hole nor a relay request with `token` gets through, and the
+/// target hears nothing of either.
+async fn assert_user_refused(port: i32, key: &str, target: &Peer, token: &str, text: &str) {
+    let mut conn = punch(port, key, &target.id, token).await;
+    assert_refused(&mut conn, text, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+    let mut conn = request_relay(port, &target.id, token).await;
+    assert_relay_refused(&mut conn, text).await;
+    assert!(target.forwarded(300).await.is_none(), "nothing reaches {}", target.id);
+}
+
+/// Both a punch hole and a relay request with `token` reach the target.
+async fn assert_user_admitted(port: i32, key: &str, target: &Peer, token: &str) {
+    let mut conn = punch(port, key, &target.id, token).await;
+    assert_forwarded(&mut conn, target).await;
+    let _conn = request_relay(port, &target.id, token).await;
+    match target.forwarded(3000).await.map(|m| m.union) {
+        Some(Some(rendezvous_message::Union::RequestRelay(_))) => {}
+        other => panic!("expected the relay request at {}, got {other:?}", target.id),
+    }
+}
+
+fn user_policy(alice_reaches: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "mode": "approved",
+        "allow": ["usr-desk1", "usr-desk2", "usr-laptop-a", "usr-laptop-b", "usr-laptop-c", "usr-laptop-x"],
+        "incoming_only": ["usr-kiosk"],
+        "tokens": {
+            sha256_hex("token-admin"): "usr-laptop-a",
+            sha256_hex("token-alice"): "usr-laptop-b",
+            sha256_hex("token-bob"): "usr-laptop-c",
+            sha256_hex("token-disabled"): "usr-laptop-x",
+            sha256_hex("token-no-user"): "usr-laptop-x",
+            sha256_hex("token-alice-kiosk"): "usr-kiosk",
+        },
+        // On, to show that an address never stands in for a user.
+        "ip_match": true,
+        "user_access": true,
+        "token_users": {
+            sha256_hex("token-admin"): "1",
+            sha256_hex("token-alice"): "2",
+            sha256_hex("token-bob"): "3",
+            sha256_hex("token-disabled"): "4",
+            sha256_hex("token-alice-kiosk"): "2",
+        },
+        "all_access": ["1"],
+        "user_devices": { "2": alice_reaches, "3": [] }
+    })
+}
+
+/// Per-user access: each signed-in user reaches the devices the console names
+/// for them and no others, from the client and from the web client alike.
+#[tokio::test]
+async fn users_reach_only_their_own_devices() {
+    let (url, console) = start_console(user_policy(&["usr-desk1"]));
+    let dir = tempfile::tempdir().unwrap();
+    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_USER, Some(&url));
+    wait_policy(PORT_USER, "user_access=true").await;
+    let desk1 = Peer::register(PORT_USER, "usr-desk1").await;
+    let desk2 = Peer::register(PORT_USER, "usr-desk2").await;
+
+    // The RustDesk client, by its access token.
+    assert_user_admitted(PORT_USER, &key, &desk1, "token-alice").await;
+    assert_user_refused(PORT_USER, &key, &desk2, "token-alice", DENY_USER).await;
+    assert_user_refused(PORT_USER, &key, &desk1, "token-bob", DENY_USER).await;
+    assert_user_admitted(PORT_USER, &key, &desk1, "token-admin").await;
+    assert_user_admitted(PORT_USER, &key, &desk2, "token-admin").await;
+
+    // A user the policy no longer lists, and a token without a user.
+    assert_user_refused(PORT_USER, &key, &desk1, "token-disabled", DENY_USER).await;
+    assert_user_refused(PORT_USER, &key, &desk1, "token-no-user", DENY_USER).await;
+
+    // Signed out, or with an unknown token: refused although ip_match is on
+    // and approved devices are registered from this very address.
+    assert_user_refused(PORT_USER, &key, &desk1, "", DENY_SIGN_IN).await;
+    assert_user_refused(PORT_USER, &key, &desk1, "made-up-token", DENY_SIGN_IN).await;
+
+    // The user's access does not lift the limits on the device they use.
+    assert_user_refused(PORT_USER, &key, &desk1, "token-alice-kiosk", DENY_INCOMING_ONLY).await;
+
+    // The web client, by its ticket.
+    let web = |user: &str| signed_ticket("cdw1", 600, user);
+    assert_user_admitted(PORT_USER, &key, &desk1, &web("web-2")).await;
+    assert_user_refused(PORT_USER, &key, &desk2, &web("web-2"), DENY_USER).await;
+    assert_user_refused(PORT_USER, &key, &desk1, &web("web-3"), DENY_USER).await;
+    assert_user_refused(PORT_USER, &key, &desk1, &web("web-4"), DENY_USER).await;
+    assert_user_admitted(PORT_USER, &key, &desk2, &web("web-1")).await;
+    // Changing the user breaks the signature.
+    let forged = web("web-3").replace("web-3", "web-1");
+    assert_user_refused(PORT_USER, &key, &desk1, &forged, DENY_SIGN_IN).await;
+
+    // A share link still opens the one device it names.
+    let share = signed_ticket("cdw2", 600, "usr-desk2.share-9");
+    assert_user_admitted(PORT_USER, &key, &desk2, &share).await;
+    assert_user_refused(PORT_USER, &key, &desk1, &share, DENY_SIGN_IN).await;
+
+    // A device that does not exist gets the same answer as one out of reach.
+    let mut conn = punch(PORT_USER, &key, "usr-nowhere", "token-alice").await;
+    assert_refused(&mut conn, DENY_USER, punch_hole_response::Failure::LICENSE_MISMATCH).await;
+
+    // The console moves alice from desk 1 to desk 2: same token, same ticket.
+    let ticket = web("web-2");
+    set_policy(&console, user_policy(&["usr-desk2"]));
+    let mut moved = false;
+    for _ in 0..50 {
+        let mut conn = punch(PORT_USER, &key, &desk2.id, "token-alice").await;
+        if reply(&mut conn, 200).await.is_none() {
+            moved = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(moved, "the new policy never applied");
+    while desk2.forwarded(300).await.is_some() {}
+    assert_user_refused(PORT_USER, &key, &desk1, "token-alice", DENY_USER).await;
+    assert_user_refused(PORT_USER, &key, &desk1, &ticket, DENY_USER).await;
+    assert_user_admitted(PORT_USER, &key, &desk2, "token-alice").await;
+    assert_user_admitted(PORT_USER, &key, &desk2, &ticket).await;
+}
+
+/// Without `user_access`, user data in the policy changes nothing.
+#[tokio::test]
+async fn user_data_is_ignored_while_user_access_is_off() {
+    let mut body = user_policy(&[]);
+    body["user_access"] = false.into();
+    let (url, _console) = start_console(body);
+    let dir = tempfile::tempdir().unwrap();
+    let (_hbbs, key) = spawn_hbbs(dir.path(), PORT_USER_OPEN, Some(&url));
+    wait_policy(PORT_USER_OPEN, "user_access=false").await;
+    let desk1 = Peer::register(PORT_USER_OPEN, "usr-desk1").await;
+    let _laptop = Peer::register(PORT_USER_OPEN, "usr-laptop-b").await;
+
+    assert_user_admitted(PORT_USER_OPEN, &key, &desk1, "token-alice").await;
+    assert_user_admitted(PORT_USER_OPEN, &key, &desk1, &signed_ticket("cdw1", 600, "web-3")).await;
+    assert_user_admitted(PORT_USER_OPEN, &key, &desk1, "").await;
 }
 
 /// The last good policy survives a console outage and a restart; unchanged

@@ -14,6 +14,23 @@ of upstream so the two are never mistaken for each other.
 
 ---
 
+## Unreleased
+
+### hbbs: per-user device access (2026-12-26)
+
+- The console's policy may carry `user_access`, `token_users`, `all_access` and
+  `user_devices`. With `user_access` on, a punch hole or relay request is
+  refused unless the asking user may reach its target. The user comes from the
+  access token or the web client ticket (`cdw1`, subject `web-<user id>`); a
+  request with neither is refused, `ip_match` or not. Share link tickets
+  (`cdw2`) still admit their one device. Off when the console does not send it.
+- hbbs adds `(user-access)` to its `User-Agent` on the console link, so the
+  console can tell that it enforces this. The `policy` admin command shows it.
+- `src/policy.rs`: `Snapshot::check_user`, `ticket_user`, `check_initiator`.
+  New tests there and in `tests/access_policy.rs`.
+
+---
+
 ## 1.5.1 (2026-11-05)
 
 ### hbbs: relay uuids checked before forwarding (2026-11-05)
